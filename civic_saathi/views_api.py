@@ -1984,8 +1984,8 @@ def trigger_escalation(request):
 @permission_classes([IsAuthenticated])
 def analyze_complaint_image(request):
     """
-    Accepts an image upload and uses Gemini Vision to auto-generate
-    complaint fields: title, department, description, and location.
+    Accepts an image upload and uses Gemini Vision to verify whether it shows
+    a real civic/municipal issue, and if so, generates structured fields.
     """
     import json
     import io
@@ -1997,35 +1997,44 @@ def analyze_complaint_image(request):
         return Response({'error': 'Image is required'}, status=400)
 
     try:
-        # Build department list to pass to Gemini
         departments = Department.objects.all()
         dept_list_str = '\n'.join(f'- {d.name}' for d in departments)
 
-        # Load image bytes into PIL
         image_bytes = image_file.read()
         pil_image = PIL_Image.open(io.BytesIO(image_bytes))
 
         client = genai.Client(api_key=settings.GEMINI_API_KEY)
 
-        prompt = f"""You are an AI assistant for a Smart City civic complaint platform called CivicSaathi.
-Analyze the provided image and generate a structured civic complaint based solely on what you can see.
+        prompt = f"""You are a STRICT civic issue verifier and classifier for CivicSaathi.
+Examine the image carefully and decide ONLY if it shows a REAL, ACTIONABLE PUBLIC / MUNICIPAL CIVIC ISSUE
+(such as potholes, damaged roads, garbage heaps/overflowing bins, broken streetlights, open/damaged manholes,
+water pipe leakage/burst, waterlogging, sewage overflow, or public infrastructure damage).
 
-Available municipal departments (choose EXACTLY one):
+HARD REJECTION RULES (set "is_valid_civic_issue": false):
+- Notebook pages, ruled/unruled paper, handwritten notes, math/science equations, exam/textbook pages, documents.
+- Screens (phone, laptop, monitor, TV), selfies, portraits, memes, indoor rooms/furniture, food, pets/household items.
+- Any image where no clear municipal/public civic issue is visible.
+- NEVER force-fit non-civic images (such as math notes on paper) into civic complaints or "defacement of municipal property".
+
+Available municipal departments (ONLY choose from this exact list when valid):
 {dept_list_str}
 
-Instructions:
-1. Identify the civic issue visible in the image.
-2. Generate a SHORT, clear complaint title (max 10 words).
-3. Select the MOST APPROPRIATE department from the list above using the EXACT name provided.
-4. Write a DETAILED, factual description of the issue (minimum 30 words) based on what is visible.
-5. Describe the TYPE OF PLACE or scene visible in the image as a short location phrase.
-   Focus on what kind of PUBLIC PLACE or area it is — NOT a street address.
-   Examples: "Public dustbin near a residential building entrance", "Roadside pothole on a busy street",
-   "Public washroom in a park", "Overflowing drain near a market area", "Broken streetlight on a main road".
-   Be concise (max 10 words). Always provide a meaningful scene-based description — never say it is unknown.
+If "is_valid_civic_issue" is false OR "confidence" < 0.70:
+- Set "title": "", "department": "", "description": "", "location": ""
+- Explain clearly in "rejection_reason" why the image is not a valid civic complaint.
 
-Respond ONLY with the following JSON and no other text:
+If "is_valid_civic_issue" is true AND "confidence" >= 0.70:
+- Set "rejection_reason": ""
+- "title": short clear complaint title (max 10 words)
+- "department": EXACT department name from the list above
+- "description": factual description of the visible civic issue (minimum 30 words)
+- "location": short public-place type description (max 10 words, e.g., "Roadside pothole on a busy street", NOT a street address)
+
+Respond ONLY with valid JSON (no markdown fences, no extra text):
 {{
+  "is_valid_civic_issue": true or false,
+  "confidence": 0.0 to 1.0,
+  "rejection_reason": "<reason if invalid, else empty string>",
   "title": "<short complaint title>",
   "department": "<exact department name from list>",
   "description": "<detailed description>",
@@ -2038,7 +2047,6 @@ Respond ONLY with the following JSON and no other text:
         )
 
         raw = response.text.strip()
-        # Strip possible markdown code fences
         if raw.startswith('```'):
             parts = raw.split('```')
             raw = parts[1] if len(parts) > 1 else raw
@@ -2048,25 +2056,47 @@ Respond ONLY with the following JSON and no other text:
 
         data = json.loads(raw)
 
-        # Match department by exact name, then partial
+        is_valid = bool(data.get('is_valid_civic_issue', False))
+        try:
+            confidence = float(data.get('confidence', 0.0))
+        except (TypeError, ValueError):
+            confidence = 0.0
+
+        if not is_valid or confidence < 0.70:
+            reason = (data.get('rejection_reason') or '').strip() or (
+                "This image does not show a clear municipal or civic issue. "
+                "Please upload a photo of a real public problem (like a pothole, garbage, broken streetlight, or water leak)."
+            )
+            return Response(
+                {
+                    'valid_civic_issue': False,
+                    'confidence': confidence,
+                    'error': reason,
+                    'message': reason,
+                },
+                status=400,
+            )
+
         matched_dept = None
-        ai_dept_name = data.get('department', '').strip()
+        ai_dept_name = (data.get('department') or '').strip()
         for dept in departments:
             if dept.name.lower() == ai_dept_name.lower():
                 matched_dept = dept
                 break
-        if not matched_dept:
+        if not matched_dept and ai_dept_name:
             for dept in departments:
                 if dept.name.lower() in ai_dept_name.lower() or ai_dept_name.lower() in dept.name.lower():
                     matched_dept = dept
                     break
 
         return Response({
-            'title': data.get('title', '').strip(),
+            'valid_civic_issue': True,
+            'confidence': confidence,
+            'title': (data.get('title') or '').strip(),
             'department_name': matched_dept.name if matched_dept else ai_dept_name,
             'department_id': matched_dept.id if matched_dept else None,
-            'description': data.get('description', '').strip(),
-            'location': data.get('location', '').strip(),
+            'description': (data.get('description') or '').strip(),
+            'location': (data.get('location') or '').strip(),
         })
 
     except json.JSONDecodeError:
@@ -2074,4 +2104,3 @@ Respond ONLY with the following JSON and no other text:
     except Exception as e:
         logger.error(f"analyze_complaint_image error: {e}")
         return Response({'error': f'Image analysis failed: {str(e)}'}, status=500)
-

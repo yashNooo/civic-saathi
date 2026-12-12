@@ -1,10 +1,15 @@
-from rest_framework import generics, permissions
+from rest_framework import generics, permissions, status
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.response import Response
+
 from .models import Complaint, ComplaintLog
 from .serializers import (
-    ComplaintSerializer,
     ComplaintCreateSerializer,
-    ComplaintLogSerializer
+    ComplaintLogSerializer,
+    ComplaintSerializer,
 )
+
 
 # ---------------------------
 # User creates a complaint
@@ -15,7 +20,7 @@ class ComplaintCreateView(generics.CreateAPIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def perform_create(self, serializer):
-        serializer.save(user=self.request.user)   # auto-attach user
+        serializer.save(user=self.request.user)
 
 
 # ---------------------------
@@ -27,7 +32,7 @@ class MyComplaintsView(generics.ListAPIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        return Complaint.objects.filter(user=self.request.user)
+        return Complaint.objects.filter(user=self.request.user).order_by("-created_at")
 
 
 # ---------------------------
@@ -52,3 +57,35 @@ class ComplaintLogsView(generics.ListAPIView):
         return ComplaintLog.objects.filter(
             complaint_id=self.kwargs["pk"]
         ).order_by("-timestamp")
+
+
+# ---------------------------
+# User logout
+# POST /api/logout/
+# ---------------------------
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def logout(request):
+    """User logout"""
+    if hasattr(request.user, "auth_token"):
+        request.user.auth_token.delete()
+    return Response({"message": "Successfully logged out"}, status=status.HTTP_200_OK)
+
+
+# ---------------------------
+# Worker logout
+# POST /api/worker/logout/
+# ---------------------------
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def worker_logout(request):
+    """Worker logout"""
+    if hasattr(request, "auth") and hasattr(request.auth, "delete"):
+        request.auth.delete()
+    elif (
+        hasattr(request.user, "is_authenticated")
+        and request.user.is_authenticated
+        and hasattr(request.user, "auth_token")
+    ):
+        request.user.auth_token.delete()
+    return Response({"message": "Worker logged out successfully"}, status=status.HTTP_200_OK)
